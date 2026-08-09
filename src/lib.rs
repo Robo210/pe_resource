@@ -3,7 +3,6 @@
 mod rsrc {
     use core::fmt::Write;
     use thiserror::Error;
-    use zerocopy::FromBytes;
     use zerocopy_derive::{FromBytes, Immutable, KnownLayout};
 
     #[derive(Error, Debug)]
@@ -169,44 +168,46 @@ mod rsrc {
 
     #[derive(Debug, Copy, Clone)]
     pub struct IndexedString<'a> {
-        buf: &'a [u16],
+        buf: &'a [u8],
     }
 
     impl<'a> IndexedString<'a> {
         pub fn try_parse(buf: &[u8], offset: usize) -> Result<IndexedString<'_>, PEError> {
-            let cch = match u16::ref_from_bytes(&buf[offset..(offset + size_of::<u16>())]) {
-                Ok(cch) => *cch,
-                Err(_) => {
-                    return Err(PEError::BufferSizeError(
+            let length_end =
+                offset
+                    .checked_add(size_of::<u16>())
+                    .ok_or(PEError::BufferSizeError(
                         buf.len(),
                         offset,
                         size_of::<u16>(),
-                    ));
-                }
-            } as usize;
+                    ))?;
+            let length = buf.get(offset..length_end).ok_or(PEError::BufferSizeError(
+                buf.len(),
+                offset,
+                size_of::<u16>(),
+            ))?;
+            let cch = u16::from_le_bytes([length[0], length[1]]) as usize;
+            let string_size = cch
+                .checked_mul(size_of::<u16>())
+                .ok_or(PEError::BufferSizeError(buf.len(), length_end, usize::MAX))?;
+            let string_end = length_end
+                .checked_add(string_size)
+                .ok_or(PEError::BufferSizeError(buf.len(), length_end, string_size))?;
+            let string = buf
+                .get(length_end..string_end)
+                .ok_or(PEError::BufferSizeError(buf.len(), length_end, string_size))?;
 
-            if (cch * size_of::<u16>()) + offset + size_of::<u16>() > buf.len() {
-                return Err(PEError::BufferSizeError(
-                    buf.len(),
-                    offset,
-                    (cch * size_of::<u16>()) + size_of::<u16>(),
-                ));
-            }
-
-            // SAFETY: We verified that the remaining buffer is large enough to hold cch u16 characters
-            unsafe {
-                let u16_buf: &[u16] = core::slice::from_raw_parts(
-                    (buf[offset + size_of::<u16>()..]).as_ptr() as *const u16,
-                    cch,
-                );
-                Ok(IndexedString { buf: u16_buf })
-            }
+            Ok(IndexedString { buf: string })
         }
 
         pub fn chars(&self) -> impl Iterator<Item = char> + use<'a> {
-            char::decode_utf16(self.buf.iter().copied())
-                .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
-                .fuse()
+            char::decode_utf16(
+                self.buf
+                    .chunks_exact(size_of::<u16>())
+                    .map(|c| u16::from_le_bytes([c[0], c[1]])),
+            )
+            .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .fuse()
         }
     }
 
@@ -323,10 +324,90 @@ pub mod parser {
         }
     }
 
+    fn checked_slice(buf: &[u8], offset: usize, size: usize) -> Result<&[u8], PEError> {
+        let end =
+            offset
+                .checked_add(size)
+                .ok_or(PEError::BufferSizeError(buf.len(), offset, size))?;
+        buf.get(offset..end)
+            .ok_or(PEError::BufferSizeError(buf.len(), offset, size))
+    }
+
+    fn read_u16(buf: &[u8], offset: usize) -> Result<u16, PEError> {
+        let value = checked_slice(buf, offset, size_of::<u16>())?;
+        Ok(u16::from_le_bytes([value[0], value[1]]))
+    }
+
+    fn section_header(
+        image_file: &[u8],
+        section_headers_offset: usize,
+        index: usize,
+    ) -> Result<&_ImageSectionHeader, PEError> {
+        let relative_offset = index
+            .checked_mul(size_of::<_ImageSectionHeader>())
+            .ok_or(PEError::FormatNotSupported("section table overflow"))?;
+        let offset = section_headers_offset
+            .checked_add(relative_offset)
+            .ok_or(PEError::FormatNotSupported("section table overflow"))?;
+        _ImageSectionHeader::ref_from_bytes(checked_slice(
+            image_file,
+            offset,
+            size_of::<_ImageSectionHeader>(),
+        )?)
+        .map_err(|_| {
+            PEError::BufferSizeError(image_file.len(), offset, size_of::<_ImageSectionHeader>())
+        })
+    }
+
+    fn file_range_for_rva(
+        image_file: &[u8],
+        section_headers_offset: usize,
+        num_sections: usize,
+        rva: u32,
+        size: usize,
+    ) -> Result<core::ops::Range<usize>, PEError> {
+        let rva = rva as usize;
+        for index in 0..num_sections {
+            let section = section_header(image_file, section_headers_offset, index)?;
+            let section_rva = section.virtual_address as usize;
+            let Some(relative_offset) = rva.checked_sub(section_rva) else {
+                continue;
+            };
+            let Some(relative_end) = relative_offset.checked_add(size) else {
+                continue;
+            };
+            if relative_end > section.virtual_size as usize
+                || relative_end > section.size_of_raw_data as usize
+            {
+                continue;
+            }
+
+            let file_offset = (section.pointer_to_raw_data as usize)
+                .checked_add(relative_offset)
+                .ok_or(PEError::FormatNotSupported("section file offset overflow"))?;
+            let file_end = file_offset
+                .checked_add(size)
+                .ok_or(PEError::FormatNotSupported("section file range overflow"))?;
+            if file_end > image_file.len() {
+                return Err(PEError::BufferSizeError(
+                    image_file.len(),
+                    file_offset,
+                    size,
+                ));
+            }
+            return Ok(file_offset..file_end);
+        }
+
+        Err(PEError::FormatNotSupported(
+            "resource RVA is not backed by section data",
+        ))
+    }
+
     #[derive(Debug)]
     pub struct ImageResource<'data> {
         image_file: ImageSource<'data>,
-        rva_to_va_offset: usize,
+        section_headers_offset: usize,
+        num_sections: usize,
         resource_table_offset: usize,
         resource_table_end: usize,
     }
@@ -438,17 +519,23 @@ pub mod parser {
     struct CurrentDirectoryState<'a> {
         id: ResourceIdType<'a>,
         directory_offset: usize,
-        current_child_index: u16,
-        num_children: u16,
+        current_child_index: usize,
+        num_children: usize,
     }
 
     pub struct ImageResourceEnumerator<'a> {
         image_file: &'a [u8],
-        rva_to_va_offset: usize,
+        section_headers_offset: usize,
+        num_sections: usize,
         resource_table_offset: usize,
         resource_table_end: usize,
         current_index: usize,                    // Current index into cur_dir
         cur_dir: [CurrentDirectoryState<'a>; 3], // Arbitrary depth limit of 3 nested directories
+        // Malformed images can point many directory entries at the same subdirectory, which makes
+        // the number of enumerated entries grow multiplicatively while the file size only grows
+        // additively. A well-formed directory never visits more entries than fit in the table.
+        entry_budget: usize,
+        finished: bool,
     }
 
     impl<'a> ImageResourceEnumerator<'a> {
@@ -458,37 +545,34 @@ pub mod parser {
             // Should be a compile-time assert, but Rust doesn't have those yet.
             debug_assert!(size_of::<_ImageResourceDirectory>() >= 16);
 
-            if image_resource.resource_table_end - image_resource.resource_table_offset
-                < size_of::<_ImageResourceDirectory>()
-            {
+            let resource_table_size = image_resource
+                .resource_table_end
+                .checked_sub(image_resource.resource_table_offset)
+                .ok_or(PEError::FormatNotSupported(
+                    "invalid resource table file range",
+                ))?;
+            if resource_table_size < size_of::<_ImageResourceDirectory>() {
                 return Err(PEError::BufferSizeError(
-                    image_resource.resource_table_end - image_resource.resource_table_offset,
+                    resource_table_size,
                     0,
                     size_of::<_ImageResourceDirectory>(),
                 ));
             }
 
             let image_file = image_resource.image();
-            let buf: &[u8] = &image_file
-                [image_resource.resource_table_offset..image_resource.resource_table_end];
+            let buf = checked_slice(
+                image_file,
+                image_resource.resource_table_offset,
+                resource_table_size,
+            )?;
 
-            let num_named_entries = match u16::ref_from_bytes(&buf[12..(12 + size_of::<u16>())]) {
-                Ok(cch) => *cch,
-                Err(_) => {
-                    return Err(PEError::BufferSizeError(buf.len(), 12, size_of::<u16>()));
-                }
-            };
-
-            let num_id_entries = match u16::ref_from_bytes(&buf[14..(14 + size_of::<u16>())]) {
-                Ok(cch) => *cch,
-                Err(_) => {
-                    return Err(PEError::BufferSizeError(buf.len(), 14, size_of::<u16>()));
-                }
-            };
+            let num_named_entries = read_u16(buf, 12)? as usize;
+            let num_id_entries = read_u16(buf, 14)? as usize;
 
             Ok(ImageResourceEnumerator {
                 image_file,
-                rva_to_va_offset: image_resource.rva_to_va_offset,
+                section_headers_offset: image_resource.section_headers_offset,
+                num_sections: image_resource.num_sections,
                 resource_table_offset: image_resource.resource_table_offset,
                 resource_table_end: image_resource.resource_table_end,
                 current_index: 0,
@@ -497,7 +581,9 @@ pub mod parser {
                         id: ResourceIdType::Id(0),
                         directory_offset: 0,
                         current_child_index: 0,
-                        num_children: num_named_entries + num_id_entries,
+                        num_children: num_named_entries.checked_add(num_id_entries).ok_or(
+                            PEError::FormatNotSupported("resource directory entry count overflow"),
+                        )?,
                     },
                     // These two are lazy-initialized when we descend into subdirectories
                     CurrentDirectoryState {
@@ -513,6 +599,9 @@ pub mod parser {
                         num_children: 0,
                     },
                 ],
+                entry_budget: (resource_table_size / size_of::<_ImageResourceDirectoryEntry>())
+                    .saturating_add(1),
+                finished: false,
             })
         }
     }
@@ -523,138 +612,231 @@ pub mod parser {
         type Item = Result<Resource<'a>, PEError>;
 
         fn next(&mut self) -> Option<Self::Item> {
-            loop {
-                if self.cur_dir[self.current_index].current_child_index
-                    >= self.cur_dir[self.current_index].num_children
-                {
-                    // If the last item was the last in this directory, return to the parent directory
-                    if self.current_index > 0 {
-                        self.current_index -= 1;
-                    } else {
-                        return None;
-                    }
-                } else {
-                    break;
-                }
+            if self.finished {
+                return None;
             }
 
-            let buf: &[u8] = &self.image_file[self.resource_table_offset..self.resource_table_end];
-            let directory_offset = self.cur_dir[self.current_index].directory_offset;
-            let i = self.cur_dir[self.current_index].current_child_index;
+            let item = self.next_entry();
+            // Enumeration cannot meaningfully continue past an error or the end of the tree.
+            if !matches!(item, Some(Ok(_))) {
+                self.finished = true;
+            }
+            item
+        }
+    }
 
-            self.cur_dir[self.current_index].current_child_index += 1;
-
-            let offset = directory_offset + size_of::<_ImageResourceDirectory>();
-
-            let cur_offset = offset + size_of::<_ImageResourceDirectoryEntry>() * i as usize;
-
-            let entry = match _ImageResourceDirectoryEntry::ref_from_prefix(&buf[cur_offset..]) {
-                Ok((entry, _)) => entry,
-                Err(_) => {
-                    return Some(Err(PEError::BufferSizeError(
-                        buf.len(),
-                        cur_offset,
-                        size_of::<_ImageResourceDirectoryEntry>(),
-                    )));
-                }
-            };
-
-            let id = if entry.u1.name & 0x8000_0000 != 0 {
-                // entry is a _NamedResourceEntry
-
-                let name_offset = entry.u1.name & 0x7FFF_FFFF;
-                match IndexedString::try_parse(buf, name_offset as usize) {
-                    Ok(name) => ResourceIdType::Name(name),
-                    Err(_) => {
-                        return None;
+    impl<'a> ImageResourceEnumerator<'a> {
+        fn next_entry(&mut self) -> Option<Result<Resource<'a>, PEError>> {
+            'entries: loop {
+                loop {
+                    if self.cur_dir[self.current_index].current_child_index
+                        >= self.cur_dir[self.current_index].num_children
+                    {
+                        // If the last item was the last in this directory, return to the parent directory
+                        if self.current_index > 0 {
+                            self.current_index -= 1;
+                        } else {
+                            return None;
+                        }
+                    } else {
+                        break;
                     }
                 }
-            } else {
-                // entry is a _IdResourceEntry
-                ResourceIdType::Id(entry.u1.name as u16)
-            };
 
-            if entry.u2.offset & 0x8000_0000 == 0 {
-                // entry is not a subdirectory
-                let offset_to_data_entry = entry.u2.offset as usize;
+                match self.entry_budget.checked_sub(1) {
+                    Some(remaining) => self.entry_budget = remaining,
+                    None => {
+                        return Some(Err(PEError::FormatNotSupported(
+                            "resource directory contains too many entries",
+                        )));
+                    }
+                }
 
-                let entry_data =
-                    match _ImageResourceDataEntry::ref_from_prefix(&buf[offset_to_data_entry..]) {
-                        Ok((entry_data, _)) => entry_data,
+                let resource_table_size = match self
+                    .resource_table_end
+                    .checked_sub(self.resource_table_offset)
+                {
+                    Some(size) => size,
+                    None => {
+                        return Some(Err(PEError::FormatNotSupported(
+                            "invalid resource table file range",
+                        )));
+                    }
+                };
+                let buf = match checked_slice(
+                    self.image_file,
+                    self.resource_table_offset,
+                    resource_table_size,
+                ) {
+                    Ok(buf) => buf,
+                    Err(error) => return Some(Err(error)),
+                };
+                let directory_offset = self.cur_dir[self.current_index].directory_offset;
+                let i = self.cur_dir[self.current_index].current_child_index;
+
+                self.cur_dir[self.current_index].current_child_index += 1;
+
+                let cur_offset = match i
+                    .checked_mul(size_of::<_ImageResourceDirectoryEntry>())
+                    .and_then(|entry_offset| {
+                        directory_offset
+                            .checked_add(size_of::<_ImageResourceDirectory>())
+                            .and_then(|offset| offset.checked_add(entry_offset))
+                    }) {
+                    Some(offset) => offset,
+                    None => {
+                        return Some(Err(PEError::FormatNotSupported(
+                            "resource directory entry offset overflow",
+                        )));
+                    }
+                };
+
+                let entry_bytes =
+                    match checked_slice(buf, cur_offset, size_of::<_ImageResourceDirectoryEntry>())
+                    {
+                        Ok(entry) => entry,
+                        Err(error) => return Some(Err(error)),
+                    };
+                let entry = match _ImageResourceDirectoryEntry::ref_from_bytes(entry_bytes) {
+                    Ok(entry) => entry,
+                    Err(_) => {
+                        return Some(Err(PEError::BufferSizeError(
+                            buf.len(),
+                            cur_offset,
+                            size_of::<_ImageResourceDirectoryEntry>(),
+                        )))
+                    }
+                };
+
+                let id = if entry.u1.name & 0x8000_0000 != 0 {
+                    // entry is a _NamedResourceEntry
+
+                    let name_offset = entry.u1.name & 0x7FFF_FFFF;
+                    match IndexedString::try_parse(buf, name_offset as usize) {
+                        Ok(name) => ResourceIdType::Name(name),
+                        Err(error) => return Some(Err(error)),
+                    }
+                } else {
+                    // entry is a _IdResourceEntry
+                    ResourceIdType::Id(entry.u1.name as u16)
+                };
+
+                if entry.u2.offset & 0x8000_0000 == 0 {
+                    // entry is not a subdirectory
+                    let offset_to_data_entry = entry.u2.offset as usize;
+
+                    let entry_data_bytes = match checked_slice(
+                        buf,
+                        offset_to_data_entry,
+                        size_of::<_ImageResourceDataEntry>(),
+                    ) {
+                        Ok(entry_data) => entry_data,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let entry_data = match _ImageResourceDataEntry::ref_from_bytes(entry_data_bytes)
+                    {
+                        Ok(entry_data) => entry_data,
                         Err(_) => {
                             return Some(Err(PEError::BufferSizeError(
                                 buf.len(),
                                 offset_to_data_entry,
                                 size_of::<_ImageResourceDataEntry>(),
-                            )));
+                            )))
                         }
                     };
 
-                let rva_to_data = entry_data.offset_to_data as usize;
-                let data_size = entry_data.size as usize;
+                    let rva_to_data = entry_data.offset_to_data;
+                    let data_size = entry_data.size as usize;
+                    let data_range = match file_range_for_rva(
+                        self.image_file,
+                        self.section_headers_offset,
+                        self.num_sections,
+                        rva_to_data,
+                        data_size,
+                    ) {
+                        Ok(range) => range,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let data = &self.image_file[data_range];
 
-                let data_offset = rva_to_data - self.rva_to_va_offset;
-                let data = &self.image_file[data_offset..data_offset + data_size];
+                    let mut rsrc_name = ResourceIdType::Id(0);
+                    let mut rsrc_id = ResourceIdType::Id(0);
+                    if self.current_index == 2 {
+                        rsrc_name = self.cur_dir[1].id;
+                        rsrc_id = self.cur_dir[2].id;
+                    }
 
-                let mut rsrc_name = ResourceIdType::Id(0);
-                let mut rsrc_id = ResourceIdType::Id(0);
-                if self.current_index == 2 {
-                    rsrc_name = self.cur_dir[1].id;
-                    rsrc_id = self.cur_dir[2].id;
-                }
+                    return Some(Ok(Resource {
+                        name: rsrc_name,
+                        id: rsrc_id,
+                        data: ResourceData {
+                            id,
+                            code_page: entry_data.code_page,
+                            buf: data,
+                        },
+                    }));
+                } else {
+                    if self.current_index >= self.cur_dir.len() - 1 {
+                        return Some(Err(PEError::FormatNotSupported(
+                            "resource directory nesting is too deep",
+                        )));
+                    }
 
-                Some(Ok(Resource {
-                    name: rsrc_name,
-                    id: rsrc_id,
-                    data: ResourceData {
+                    let offset_to_subdirectory_entry = (entry.u2.offset & 0x7FFF_FFFF) as usize;
+                    // A subdirectory that points back at a directory already on the current path
+                    // would make the tree cyclic and the traversal non-terminating.
+                    if self.cur_dir[..=self.current_index]
+                        .iter()
+                        .any(|dir| dir.directory_offset == offset_to_subdirectory_entry)
+                    {
+                        return Some(Err(PEError::FormatNotSupported(
+                            "resource directory contains a cycle",
+                        )));
+                    }
+
+                    let named_entries_offset = match offset_to_subdirectory_entry.checked_add(12) {
+                        Some(offset) => offset,
+                        None => {
+                            return Some(Err(PEError::FormatNotSupported(
+                                "resource subdirectory offset overflow",
+                            )))
+                        }
+                    };
+                    let id_entries_offset = match offset_to_subdirectory_entry.checked_add(14) {
+                        Some(offset) => offset,
+                        None => {
+                            return Some(Err(PEError::FormatNotSupported(
+                                "resource subdirectory offset overflow",
+                            )))
+                        }
+                    };
+                    let num_named_entries = match read_u16(buf, named_entries_offset) {
+                        Ok(count) => count as usize,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let num_id_entries = match read_u16(buf, id_entries_offset) {
+                        Ok(count) => count as usize,
+                        Err(error) => return Some(Err(error)),
+                    };
+                    let num_children = match num_named_entries.checked_add(num_id_entries) {
+                        Some(count) => count,
+                        None => {
+                            return Some(Err(PEError::FormatNotSupported(
+                                "resource directory entry count overflow",
+                            )))
+                        }
+                    };
+
+                    self.current_index += 1;
+                    self.cur_dir[self.current_index] = CurrentDirectoryState {
                         id,
-                        code_page: entry_data.code_page,
-                        buf: data,
-                    },
-                }))
-            } else {
-                if self.current_index >= self.cur_dir.len() {
-                    panic!("Resource directory nesting is too deep");
+                        directory_offset: offset_to_subdirectory_entry,
+                        current_child_index: 0,
+                        num_children,
+                    };
+
+                    continue 'entries;
                 }
-
-                let offset_to_subdirectory_entry = (entry.u2.offset & 0x7FFF_FFFF) as usize;
-                let num_named_entries: u16 = match u16::ref_from_bytes(
-                    &buf[offset_to_subdirectory_entry + 12
-                        ..(offset_to_subdirectory_entry + 12 + size_of::<u16>())],
-                ) {
-                    Ok(n) => *n,
-                    Err(_) => {
-                        return Some(Err(PEError::BufferSizeError(
-                            buf.len(),
-                            offset_to_subdirectory_entry + 12,
-                            size_of::<u16>(),
-                        )));
-                    }
-                };
-
-                let num_id_entries: u16 = match u16::ref_from_bytes(
-                    &buf[offset_to_subdirectory_entry + 14
-                        ..(offset_to_subdirectory_entry + 14 + size_of::<u16>())],
-                ) {
-                    Ok(n) => *n,
-                    Err(_) => {
-                        return Some(Err(PEError::BufferSizeError(
-                            buf.len(),
-                            offset_to_subdirectory_entry + 14,
-                            size_of::<u16>(),
-                        )));
-                    }
-                };
-
-                self.current_index += 1;
-                self.cur_dir[self.current_index] = CurrentDirectoryState {
-                    id,
-                    directory_offset: offset_to_subdirectory_entry,
-                    current_child_index: 0,
-                    num_children: num_named_entries + num_id_entries,
-                };
-
-                self.next()
             }
         }
     }
@@ -808,9 +990,8 @@ pub mod parser {
         let resource_table = read_data_directory(IMAGE_DIRECTORY_ENTRY_RESOURCE)
             .filter(|d| d.virtual_address != 0 && d.size != 0)
             .ok_or(PEError::NoResourceTable())?;
-
-        let resource_table_start = resource_table.virtual_address as usize;
-        let resource_table_end = resource_table_start + resource_table.size as usize;
+        let resource_table_rva = resource_table.virtual_address;
+        let resource_table_size = resource_table.size as usize;
 
         // ---- IMAGE_SECTION_HEADERs ----
         let section_headers_offset = optional_header_end;
@@ -829,49 +1010,22 @@ pub mod parser {
             ));
         }
 
-        // Locate the section containing the resource table. Note: the original
-        // goblin-based predicate looked for a section whose VA range lies
-        // entirely *within* the resource directory's RVA range, which happens
-        // to work because the .rsrc section's contents normally match the
-        // resource directory exactly. Preserve that behavior to keep results
-        // identical to the previous implementation.
-        let mut resource_section: Option<&_ImageSectionHeader> = None;
-        for i in 0..num_sections {
-            let off = section_headers_offset + i * size_of::<_ImageSectionHeader>();
-            let section = _ImageSectionHeader::ref_from_bytes(
-                &buf[off..off + size_of::<_ImageSectionHeader>()],
-            )
-            .map_err(|_| {
-                PEError::BufferSizeError(buf.len(), off, size_of::<_ImageSectionHeader>())
-            })?;
-
-            if section.virtual_address as usize >= resource_table_start
-                && (section.virtual_address as usize + section.virtual_size as usize)
-                    <= resource_table_end
-            {
-                resource_section = Some(section);
-                break;
-            }
-        }
-
-        let resource_section = resource_section.ok_or(PEError::NoResourceTable())?;
-
-        // offset will almost always == resource_section.pointer_to_raw_data,
-        // because the resource table will start exactly at the start of the section.
-        let offset = resource_table_start - resource_section.virtual_address as usize
-            + resource_section.pointer_to_raw_data as usize;
-        let end = offset + resource_section.virtual_size as usize;
-
-        // Since the RVA is relative to the loaded image layout rather than the raw image on disk,
-        // we need to adjust the RVA by the difference between those two layouts.
-        let rva_to_va_offset =
-            (resource_section.virtual_address - resource_section.pointer_to_raw_data) as usize;
+        // The resource data-directory RVA may begin anywhere in a section. Only
+        // bytes backed by SizeOfRawData are available in an on-disk PE image.
+        let resource_table_range = file_range_for_rva(
+            buf,
+            section_headers_offset,
+            num_sections,
+            resource_table_rva,
+            resource_table_size,
+        )?;
 
         Ok(ImageResource {
             image_file,
-            rva_to_va_offset,
-            resource_table_offset: offset,
-            resource_table_end: end,
+            section_headers_offset,
+            num_sections,
+            resource_table_offset: resource_table_range.start,
+            resource_table_end: resource_table_range.end,
         })
     }
 }
